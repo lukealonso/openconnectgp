@@ -51,6 +51,7 @@
 #include <sys/utsname.h>
 #include <pwd.h>
 #include <termios.h>
+#include <sys/wait.h>
 #endif
 
 #include <stdio.h>
@@ -76,6 +77,15 @@ static int process_auth_form_cb(void *_vpninfo,
 				struct oc_auth_form *form);
 static void init_token(struct openconnect_info *vpninfo,
 		       oc_token_mode_t token_mode, const char *token_str);
+static int prompt_opt_select_fzf(struct openconnect_info *vpninfo,
+				 struct oc_form_opt_select *select_opt,
+				 char **saved_response);
+static int prompt_opt_select_original(struct openconnect_info *vpninfo,
+				     struct oc_form_opt_select *select_opt,
+				     char **saved_response);
+static int prompt_opt_select(struct openconnect_info *vpninfo,
+			     struct oc_form_opt_select *select_opt,
+			     char **saved_response);
 
 /* A sanity check that the openconnect executable is running against a
    library of the same version */
@@ -2639,9 +2649,128 @@ static char *prompt_for_input(const char *prompt,
 	return response;
 }
 
-static int prompt_opt_select(struct openconnect_info *vpninfo,
-			     struct oc_form_opt_select *select_opt,
-			     char **saved_response)
+static int prompt_opt_select_fzf(struct openconnect_info *vpninfo,
+				 struct oc_form_opt_select *select_opt,
+				 char **saved_response)
+{
+	FILE *fzf_in, *fzf_out;
+	char *response = NULL;
+	char line[1024];
+	int i, status;
+	pid_t pid;
+	int input_pipe[2], output_pipe[2];
+	char *selected_label = NULL;
+
+	if (!select_opt->nr_choices)
+		return -EINVAL;
+
+	if (select_opt->nr_choices == 1) {
+		response = strdup(select_opt->choices[0]->label);
+		if (saved_response)
+			*saved_response = response;
+		else
+			free(response);
+		return 0;
+	}
+
+	/* Create pipes for communication with fzf */
+	if (pipe(input_pipe) == -1 || pipe(output_pipe) == -1)
+		goto fallback;
+
+	pid = fork();
+	if (pid == -1) {
+		close(input_pipe[0]); close(input_pipe[1]);
+		close(output_pipe[0]); close(output_pipe[1]);
+		goto fallback;
+	}
+
+	if (pid == 0) {
+		/* Child process: run fzf */
+		close(input_pipe[1]);   /* Close write end of input pipe */
+		close(output_pipe[0]);  /* Close read end of output pipe */
+		
+		/* Redirect stdin and stdout */
+		dup2(input_pipe[0], STDIN_FILENO);
+		dup2(output_pipe[1], STDOUT_FILENO);
+		
+		close(input_pipe[0]);
+		close(output_pipe[1]);
+		
+		execlp("fzf", "fzf", 
+		       "--prompt", "Select GlobalProtect gateway: ",
+		       "--height", "40%",
+		       "--reverse",
+		       "--border",
+		       "--header", "Use arrow keys to navigate, Enter to select, Esc to cancel",
+		       NULL);
+		
+		/* If fzf is not found, exit with error */
+		exit(1);
+	}
+
+	/* Parent process: send choices to fzf and read result */
+	close(input_pipe[0]);   /* Close read end of input pipe */
+	close(output_pipe[1]);  /* Close write end of output pipe */
+
+	/* Send choices to fzf */
+	fzf_in = fdopen(input_pipe[1], "w");
+	if (!fzf_in) {
+		close(input_pipe[1]);
+		close(output_pipe[0]);
+		waitpid(pid, &status, 0);
+		goto fallback;
+	}
+
+	for (i = 0; i < select_opt->nr_choices; i++) {
+		struct oc_choice *choice = select_opt->choices[i];
+		fprintf(fzf_in, "%s (%s)\n", choice->label, choice->name);
+	}
+	fclose(fzf_in);
+
+	/* Read fzf output */
+	fzf_out = fdopen(output_pipe[0], "r");
+	if (fzf_out && fgets(line, sizeof(line), fzf_out)) {
+		/* Remove trailing newline */
+		line[strcspn(line, "\n")] = '\0';
+		selected_label = strdup(line);
+	}
+	if (fzf_out)
+		fclose(fzf_out);
+	else
+		close(output_pipe[0]);
+
+	/* Wait for fzf to finish */
+	waitpid(pid, &status, 0);
+	
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && selected_label) {
+		/* Extract just the label part (before the parentheses) */
+		char *paren = strrchr(selected_label, '(');
+		if (paren && paren > selected_label) {
+			*(paren - 1) = '\0';  /* Remove space before parentheses */
+		}
+		
+		/* Verify the selection matches a valid choice */
+		for (i = 0; i < select_opt->nr_choices; i++) {
+			if (strcmp(select_opt->choices[i]->label, selected_label) == 0) {
+				if (saved_response)
+					*saved_response = selected_label;
+				else
+					free(selected_label);
+				return 0;
+			}
+		}
+	}
+
+	free(selected_label);
+
+fallback:
+	/* Fall back to original selection method if fzf fails */
+	return prompt_opt_select_original(vpninfo, select_opt, saved_response);
+}
+
+static int prompt_opt_select_original(struct openconnect_info *vpninfo,
+				     struct oc_form_opt_select *select_opt,
+				     char **saved_response)
 {
 	int i;
 	char *response;
@@ -2680,6 +2809,21 @@ retry:
 		free(response);
 
 	return 0;
+}
+
+static int prompt_opt_select(struct openconnect_info *vpninfo,
+			     struct oc_form_opt_select *select_opt,
+			     char **saved_response)
+{
+	/* Check if we should use interactive fzf menu */
+	const char *use_fzf = getenv("OPENCONNECT_FZF");
+	
+	/* Use fzf if explicitly requested via environment variable or if we're in an interactive terminal */
+	if ((use_fzf && atoi(use_fzf)) || (isatty(STDIN_FILENO) && isatty(STDERR_FILENO) && getenv("TERM"))) {
+		return prompt_opt_select_fzf(vpninfo, select_opt, saved_response);
+	}
+	
+	return prompt_opt_select_original(vpninfo, select_opt, saved_response);
 }
 struct form_field {
 	struct form_field *next;
